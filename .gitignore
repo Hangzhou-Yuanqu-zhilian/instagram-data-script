@@ -1,1 +1,37 @@
-/.venv/
+# Python 字节码与解释器缓存。
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python 工具链缓存与测试产物。
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 本地虚拟环境。
+.venv/
+venv/
+env/
+ENV/
+
+# IDE 与操作系统生成文件。
+.idea/
+.vscode/
+.DS_Store
+
+# 本地环境变量文件；保留示例模板以便交接。
+.env
+.env.*
+!.env.example
+
+# Playwright 运行期产物。
+# `data/playwright/` 保存浏览器用户目录与登录态，`data/playwright-browsers/`
+# 保存下载后的 Chromium 二进制，二者都属于本地运行缓存，不应纳入版本控制。
+data/playwright/
+data/playwright-browsers/
+
+# 运行时会话配置，可能包含敏感凭据。
+data/runtime-settings.json
