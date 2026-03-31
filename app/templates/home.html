@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block body %}
+<main class="shell">
+  <section class="masthead">
+    <div class="brand-column">
+      <p class="eyebrow">Instagram 抓取工作台</p>
+      <h1>同步状态、媒体落盘和补抓入口集中在一处。</h1>
+      <p class="lede">项目启动后会自动拉起 Playwright 浏览器，并打开当前工作台页面。点击开始抓取时，如果浏览器里还没登录 Instagram，系统会先切到登录页，等你登录成功后继续抓取。</p>
+    </div>
+    <div class="session-banner" data-browser-session-banner>
+      <strong>浏览器状态</strong>
+      <span data-browser-session-text>
+        {% if browser_session.logged_in %}
+        已登录 Instagram，可直接开始抓取。
+        {% elif browser_session.browser_ready %}
+        浏览器已启动，但还没有登录 Instagram。
+        {% else %}
+        浏览器尚未就绪：{{ browser_session.startup_error or "等待初始化。" }}
+        {% endif %}
+      </span>
+    </div>
+    <form action="/accounts" method="post" class="command-form">
+      <label>
+        <span>Instagram 用户名</span>
+        <input
+          type="text"
+          name="username"
+          placeholder="例如 instagram"
+          required
+        />
+      </label>
+      <button type="submit">创建并进入工作台</button>
+    </form>
+  </section>
+
+  <section class="accounts-strip">
+    <header class="section-head">
+      <div>
+        <p class="section-kicker">Accounts</p>
+        <h2>已登记账号</h2>
+      </div>
+      <p class="section-note">{{ account_rows|length }} 个账号已接入</p>
+    </header>
+
+    {% if account_rows %}
+    <div class="account-list">
+      {% for row in account_rows %}
+      <a class="account-row reveal" href="/accounts/{{ row.account.id }}">
+        <div class="account-row__identity">
+          <strong>@{{ row.account.username }}</strong>
+          <span>{{ row.account.mode }} / {{ row.account.status }}</span>
+        </div>
+        <div class="account-row__metrics">
+          <span>{{ row.summary.total_posts }} 帖</span>
+          <span>{{ row.summary.completed_posts }} 完整</span>
+          <span>{{ row.summary.failed_posts }} 失败</span>
+        </div>
+        <div class="account-row__tail">
+          <span>{% if row.is_running %}同步中{% elif row.latest_run %}最近于 {{ row.latest_run.started_at.strftime("%m-%d %H:%M") }}{% else %}尚未同步{% endif %}</span>
+        </div>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-stage reveal">
+      <p>还没有抓取账号。先在上方输入一个用户名建立工作台；真正开始抓取时，系统会自动检查 Instagram 登录态。</p>
+    </div>
+    {% endif %}
+  </section>
+</main>
+{% endblock %}

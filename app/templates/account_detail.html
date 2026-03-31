@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+
+{% block body %}
+<main class="workspace">
+  <section class="workspace-hero{% if background_path %} workspace-hero--with-media{% endif %}" {% if background_path %}style="--hero-image: url('{{ background_path }}');"{% endif %}>
+    <div class="workspace-hero__overlay"></div>
+    <div class="workspace-hero__content">
+      <div class="workspace-hero__intro">
+        <p class="eyebrow">Account Workspace</p>
+        <h1>@{{ account.username }}</h1>
+        <p class="lede">最近同步时间：{{ account.last_crawled_at.strftime("%Y-%m-%d %H:%M") if account.last_crawled_at else "尚未执行" }}</p>
+      </div>
+      <div class="workspace-hero__controls">
+        <button
+          type="button"
+          class="primary-action"
+          data-crawl-trigger
+          data-account-id="{{ account.id }}"
+          {% if is_running %}disabled{% endif %}
+        >
+          {% if is_running %}
+          同步中…
+          {% else %}
+          开始抓取
+          {% endif %}
+        </button>
+        <a href="/" class="secondary-action">返回账号列表</a>
+      </div>
+    </div>
+    <div class="workspace-hero__metrics">
+      <div>
+        <span>总帖子</span>
+        <strong>{{ summary.total_posts }}</strong>
+      </div>
+      <div>
+        <span>已完整</span>
+        <strong>{{ summary.completed_posts }}</strong>
+      </div>
+      <div>
+        <span>失败</span>
+        <strong>{{ summary.failed_posts }}</strong>
+      </div>
+      <div>
+        <span>模式</span>
+        <strong>{{ account.mode }}</strong>
+      </div>
+    </div>
+    {% if account.last_error %}
+    <p class="workspace-alert">最近一次错误：{{ account.last_error }}</p>
+    {% endif %}
+    <p class="workspace-alert" data-crawl-status>
+      {% if browser_session.logged_in %}
+      当前浏览器已登录 Instagram，可以直接抓取。
+      {% elif browser_session.browser_ready %}
+      当前浏览器尚未登录 Instagram。点击“开始抓取”后会自动切到登录页，登录成功后继续。
+      {% else %}
+      当前浏览器尚未就绪：{{ browser_session.startup_error or "等待初始化。" }}
+      {% endif %}
+    </p>
+  </section>
+
+  <section class="workspace-grid">
+    <aside class="timeline-panel reveal">
+      <header class="section-head">
+        <div>
+          <p class="section-kicker">Runs</p>
+          <h2>抓取记录</h2>
+        </div>
+      </header>
+      <div class="run-list">
+        {% for run in runs %}
+        <div class="run-item">
+          <strong>{{ run.started_at.strftime("%m-%d %H:%M") }}</strong>
+          <span>{{ run.status }} / 扫描 {{ run.scanned_posts }} / 新增 {{ run.new_posts }} / 补抓 {{ run.recovered_posts }}</span>
+          {% if run.error_summary %}
+          <em>{{ run.error_summary }}</em>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </aside>
+
+    <section class="posts-panel">
+      <header class="section-head">
+        <div>
+          <p class="section-kicker">Posts</p>
+          <h2>帖子流</h2>
+        </div>
+        <div class="filter-row">
+          <a href="/accounts/{{ account.id }}" class="{% if not status_filter %}is-active{% endif %}">全部</a>
+          <a href="/accounts/{{ account.id }}?status=completed" class="{% if status_filter == 'completed' %}is-active{% endif %}">已完成</a>
+          <a href="/accounts/{{ account.id }}?status=pending" class="{% if status_filter == 'pending' %}is-active{% endif %}">待补抓</a>
+          <a href="/accounts/{{ account.id }}?status=failed" class="{% if status_filter == 'failed' %}is-active{% endif %}">失败</a>
+        </div>
+      </header>
+      <div class="post-stream">
+        {% for post in posts %}
+        <a class="post-line reveal {% if selected_post and selected_post.id == post.id %}is-selected{% endif %}" href="/accounts/{{ account.id }}?post_id={{ post.id }}{% if status_filter %}&status={{ status_filter }}{% endif %}">
+          <div class="post-line__media">
+            {% if post.preview_path %}
+            <img src="{{ post.preview_path }}" alt="帖子预览" />
+            {% else %}
+            <div class="media-placeholder">{{ post.post_type }}</div>
+            {% endif %}
+          </div>
+          <div class="post-line__content">
+            <strong>{{ post.caption_excerpt }}</strong>
+            <span>{{ post.published_at.strftime("%Y-%m-%d %H:%M") if post.published_at else "未知时间" }}</span>
+          </div>
+          <div class="post-line__meta">
+            <span>{{ post.media_count }} 项媒体</span>
+            <em class="status-badge status-{{ post.crawl_status }}">{{ post.crawl_status }}</em>
+          </div>
+        </a>
+        {% else %}
+        <div class="empty-stage">
+          <p>当前筛选条件下还没有帖子记录。先执行一次同步，或切换筛选查看其他状态。</p>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="detail-panel reveal">
+      <header class="section-head">
+        <div>
+          <p class="section-kicker">Detail</p>
+          <h2>帖子详情</h2>
+        </div>
+      </header>
+      {% if selected_post %}
+      <div class="detail-copy">
+        <p class="detail-meta">Shortcode {{ selected_post.shortcode }} / {{ selected_post.crawl_status }}</p>
+        <p>{{ selected_post.caption or "暂无正文。" }}</p>
+      </div>
+      <div class="media-wall">
+        {% for media in selected_media %}
+        <figure class="media-frame">
+          {% if media.media_type == 'video' %}
+          <video controls preload="metadata" src="{{ media.preview_url }}"></video>
+          {% else %}
+          <img src="{{ media.preview_url }}" alt="媒体预览 {{ loop.index }}" />
+          {% endif %}
+          <figcaption>
+            <span>{{ media.media_type }} / {{ media.upload_status }}</span>
+            <small>{{ media.object_key or "未上传" }}</small>
+          </figcaption>
+        </figure>
+        {% endfor %}
+      </div>
+      {% if selected_post.last_error %}
+      <p class="workspace-alert">帖子错误：{{ selected_post.last_error }}</p>
+      {% endif %}
+      {% else %}
+      <div class="empty-stage">
+        <p>还没有可展示的帖子。执行同步后，这里会展示正文、图片、视频和对象键状态。</p>
+      </div>
+      {% endif %}
+    </section>
+  </section>
+</main>
+{% endblock %}

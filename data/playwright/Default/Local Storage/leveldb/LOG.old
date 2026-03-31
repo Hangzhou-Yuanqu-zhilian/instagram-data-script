@@ -1,0 +1,6 @@
+2026/03/31-20:39:26.767 95d5c2 Reusing MANIFEST /Users/cxl/ai_workspace/ins-script/data/playwright/Default/Local Storage/leveldb/MANIFEST-000001
+2026/03/31-20:39:26.769 95d5c2 Recovering log #23
+2026/03/31-20:39:26.770 95d5c2 Reusing old log /Users/cxl/ai_workspace/ins-script/data/playwright/Default/Local Storage/leveldb/000023.log 
+2026/03/31-20:44:00.285 95d5c6 Level-0 table #27: started
+2026/03/31-20:44:00.288 95d5c6 Level-0 table #27: 17390 bytes OK
+2026/03/31-20:44:00.290 95d5c6 Delete type=0 #23
