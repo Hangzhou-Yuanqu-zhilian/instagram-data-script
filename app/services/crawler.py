@@ -15,6 +15,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
@@ -375,6 +376,33 @@ class InstagramCrawler:
               const article = document.querySelector("article") || document.body;
               const mediaItems = [];
               const seenKeys = new Set();
+              const normalizeText = (value) => (value || "").replace(/\\s+/g, " ").trim();
+              const isTranslationLabel = (value) => {
+                const normalized = normalizeText(value).toLowerCase();
+                if (!normalized) {
+                  return false;
+                }
+                return [
+                  "查看翻译",
+                  "显示翻译",
+                  "see translation",
+                  "view translation",
+                  "show translation",
+                  "번역 보기",
+                  "번역보기",
+                  "ver traducción",
+                  "voir la traduction",
+                  "traduzione",
+                  "翻訳を見る",
+                ].includes(normalized);
+              };
+              const isRelativeTimeText = (value) => {
+                const normalized = normalizeText(value).toLowerCase();
+                if (!normalized) {
+                  return false;
+                }
+                return /^\\d+\\s*(?:s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|year|years|秒|分钟|分|小时|小時|天|日|周|週|月|年|시간|분|일|주|개월|년|時間|日間|週間|か月|ヶ月|年)$/.test(normalized);
+              };
               const looksLikeAvatarOrUiAsset = (value) => {
                 const normalized = (value || "").toLowerCase();
                 if (!normalized) {
@@ -456,6 +484,34 @@ class InstagramCrawler:
                   ""
                 );
               };
+              const extractCaptionFromAuthorBlock = () => {
+                const timeNodes = Array.from(article.querySelectorAll("time"));
+                for (const timeNode of timeNodes) {
+                  let current = timeNode.parentElement;
+                  for (let depth = 0; current && current !== article && depth < 6; depth += 1, current = current.parentElement) {
+                    const profileLink = Array.from(current.querySelectorAll('a[href^="/"]')).find((anchor) => {
+                      const href = anchor.getAttribute("href") || "";
+                      return /^\\/(?!p\\/|reel\\/|tv\\/|explore\\/|stories\\/|accounts\\/|direct\\/)[^/?#]+\\/?$/i.test(href);
+                    });
+                    if (!profileLink) {
+                      continue;
+                    }
+                    const username = normalizeText(profileLink.textContent);
+                    const textCandidates = Array.from(current.querySelectorAll("span"))
+                      .map((node) => normalizeText(node.textContent))
+                      .filter(Boolean);
+                    const uniqueTexts = textCandidates.filter((value, index) => textCandidates.indexOf(value) === index);
+                    const contentTexts = uniqueTexts.filter(
+                      (value) => value !== username && !isRelativeTimeText(value) && !isTranslationLabel(value)
+                    );
+                    const caption = contentTexts.find((value) => value.length >= 2);
+                    if (caption) {
+                      return caption;
+                    }
+                  }
+                }
+                return "";
+              };
               const pushMedia = (mediaType, sourceCandidates, previewCandidates) => {
                 const bestSource = chooseBestSource(mediaType, sourceCandidates);
                 if (!bestSource) {
@@ -526,11 +582,12 @@ class InstagramCrawler:
                 pushMedia("image", [metaImage, ...matchedImages], [metaImage, ...matchedImages]);
               }
 
-              const captionNode =
+              const legacyCaptionNode =
                 document.querySelector("article h1") ||
                 document.querySelector("article ul li h1") ||
                 document.querySelector("article ul li span") ||
                 document.querySelector("main h1");
+              const authorBlockCaption = extractCaptionFromAuthorBlock();
               const timeNode = document.querySelector("time");
               const canonical = document.querySelector('link[rel="canonical"]')?.href || location.href;
               const metaDescription =
@@ -540,7 +597,10 @@ class InstagramCrawler:
 
               return {
                 url: canonical,
-                caption: captionNode?.textContent?.trim() || "",
+                caption_candidates: [
+                  normalizeText(legacyCaptionNode?.textContent || ""),
+                  normalizeText(authorBlockCaption),
+                ].filter(Boolean),
                 meta_description: metaDescription,
                 published_at: timeNode?.getAttribute("datetime") || null,
                 media_items: mediaItems,
@@ -556,7 +616,7 @@ class InstagramCrawler:
             shortcode=self._extract_shortcode(str(payload.get("url") or f"https://www.instagram.com/p/{shortcode}/")),
             url=str(payload.get("url") or f"https://www.instagram.com/p/{shortcode}/"),
             caption=(
-                str(payload.get("caption") or "").strip()
+                self._pick_richer_caption_from_object(payload.get("caption_candidates"))
                 or self._extract_caption_from_meta_description(str(payload.get("meta_description") or ""))
                 or None
             ),
@@ -1933,20 +1993,60 @@ class InstagramCrawler:
             for fragment in reversed(quoted):
                 candidate = fragment.strip()
                 if candidate:
-                    return candidate
+                    return self._normalize_caption_text(candidate) or None
         if ":" in normalized:
             candidate = normalized.rsplit(":", 1)[-1].strip().strip('"')
             if candidate:
-                return candidate
-        return normalized
+                return self._normalize_caption_text(candidate) or None
+        return self._normalize_caption_text(normalized) or None
 
     def _pick_richer_caption(self, values: list[str | None]) -> str | None:
         """从多路正文候选里挑选信息量更高的一条。"""
 
-        normalized_values = [str(value or "").strip() for value in values if str(value or "").strip()]
+        normalized_values = [self._normalize_caption_text(value) for value in values]
+        normalized_values = [value for value in normalized_values if value]
         if not normalized_values:
             return None
         return max(normalized_values, key=len)
+
+    def _pick_richer_caption_from_object(self, values: object) -> str | None:
+        """从未知结构中提取多条正文候选，并挑出信息量最高的一条。"""
+
+        if isinstance(values, list):
+            return self._pick_richer_caption([str(value or "") for value in values])
+        return self._normalize_caption_text(values) or None
+
+    def _normalize_caption_text(self, value: object) -> str:
+        """清洗正文候选，去掉翻译按钮、时间文案和无信息占位符。
+
+        Instagram 详情页现在经常把“用户名 + 时间 + 正文 + 查看翻译”渲染在同一个块里。
+        如果不做收敛，抓取器很容易把 `查看翻译`、`.` 之类的占位文本误当正文写入数据库。
+        """
+
+        text = re.sub(r"\s+", " ", str(value or "").replace("\xa0", " ")).strip()
+        if not text:
+            return ""
+        if text.lower() in {
+            "查看翻译",
+            "显示翻译",
+            "see translation",
+            "view translation",
+            "show translation",
+            "번역 보기",
+            "번역보기",
+            "ver traducción",
+            "voir la traduction",
+            "翻訳を見る",
+        }:
+            return ""
+        if re.fullmatch(
+            r"\d+\s*(?:s|sec|secs|second|seconds|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|year|years|秒|分钟|分|小时|小時|天|日|周|週|月|年|시간|분|일|주|개월|년|時間|日間|週間|か月|ヶ月|年)",
+            text.lower(),
+        ):
+            return ""
+        if not re.search(r"[\w\u00C0-\u024F\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text):
+            return ""
+        return text
 
     def _pick_first_known_integer(self, values: list[int | None]) -> int | None:
         """从一组整数候选中取第一个有效值。"""

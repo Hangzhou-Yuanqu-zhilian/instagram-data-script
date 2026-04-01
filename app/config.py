@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     sync_max_posts: int = Field(default=24, alias="SYNC_MAX_POSTS")
     playwright_headless: bool = Field(default=False, alias="PLAYWRIGHT_HEADLESS")
     playwright_user_data_dir: str = Field(default="data/playwright", alias="PLAYWRIGHT_USER_DATA_DIR")
+    playwright_downloads_dir: str = Field(default="data/downloads", alias="PLAYWRIGHT_DOWNLOADS_DIR")
     playwright_navigation_timeout_ms: int = Field(default=45000, alias="PLAYWRIGHT_NAVIGATION_TIMEOUT_MS")
     playwright_login_wait_seconds: int = Field(default=300, alias="PLAYWRIGHT_LOGIN_WAIT_SECONDS")
     playwright_slow_mo_ms: int = Field(default=0, alias="PLAYWRIGHT_SLOW_MO_MS")

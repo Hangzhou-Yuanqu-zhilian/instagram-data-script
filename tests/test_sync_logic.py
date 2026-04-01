@@ -22,6 +22,20 @@ def test_build_object_key_uses_username_shortcode_and_position() -> None:
     assert object_key == "instagram/demo_user/ABC123/02.jpg"
 
 
+def test_build_object_key_forces_mp4_extension_for_video() -> None:
+    """视频对象键应统一收敛为 `.mp4`，避免对象名残留 WebM 等不兼容后缀。"""
+
+    object_key = build_object_key(
+        "demo_user",
+        "ABC123",
+        0,
+        "https://cdn.example.com/video.webm",
+        media_type="video",
+        content_type="video/webm",
+    )
+    assert object_key == "instagram/demo_user/ABC123/00.mp4"
+
+
 def test_needs_detail_refresh_when_caption_missing() -> None:
     """缺少正文时应重新抓取详情。"""
 
@@ -145,8 +159,6 @@ def test_download_and_upload_uses_browser_headers_and_direct_httpx_client(monkey
 
     monkeypatch.setattr("app.services.sync.httpx.AsyncClient", FakeAsyncClient)
 
-    from app.services.sync import SyncManager
-
     manager = SyncManager()
     manager._storage = SimpleNamespace(upload_file=lambda *_args, **_kwargs: None)  # type: ignore[assignment]
     manager._browser_service = SimpleNamespace(  # type: ignore[assignment]
@@ -237,10 +249,10 @@ def test_download_and_upload_merges_audio_track_when_video_source_is_silent(monk
         return path, "audio/mp4"
 
     async def fake_probe_media_streams(target: str) -> MediaProbeResult:
-        """第一次探测判定原视频无声，第二次探测判定合成文件已带音轨。"""
+        """第一次探测判定原视频无声，第二次探测判定合成文件已是 H.264 带音轨。"""
 
         if target.endswith("merged-output.mp4"):
-            return MediaProbeResult(has_video=True, has_audio=True, video_codec="vp9", audio_codec="aac")
+            return MediaProbeResult(has_video=True, has_audio=True, video_codec="h264", audio_codec="aac")
         return MediaProbeResult(has_video=True, has_audio=False, video_codec="vp9", audio_codec=None)
 
     async def fake_merge_video_and_audio(
@@ -369,12 +381,12 @@ def test_download_and_upload_prefers_direct_merge_when_audio_url_is_available(mo
         output_path.write_bytes(b"dash-merged-video-with-audio" * 4096)
 
     async def fake_probe_media_streams(target: str) -> MediaProbeResult:
-        """首次探测判定直链视频无声，合流结果判定已带音轨。"""
+        """首次探测判定直链视频无声，合流结果判定已是 H.264 带音轨。"""
 
         if target.endswith("video-0.mp4"):
             return MediaProbeResult(has_video=True, has_audio=False, video_codec="vp9", audio_codec=None)
         if target.endswith(".mp4"):
-            return MediaProbeResult(has_video=True, has_audio=True, video_codec="vp9", audio_codec="aac")
+            return MediaProbeResult(has_video=True, has_audio=True, video_codec="h264", audio_codec="aac")
         if target.endswith(".m4a"):
             return MediaProbeResult(has_video=False, has_audio=True, video_codec=None, audio_codec="aac")
         raise AssertionError(f"unexpected probe target: {target}")
@@ -402,6 +414,86 @@ def test_download_and_upload_prefers_direct_merge_when_audio_url_is_available(mo
     assert checksum
     assert uploaded["content_type"] == "video/mp4"
     assert uploaded["payload"] == b"dash-merged-video-with-audio" * 4096
+
+
+def test_download_and_upload_keeps_silent_dash_video_when_audio_cannot_be_resolved(monkeypatch, tmp_path: Path) -> None:
+    """DASH 纯视频轨若最终仍拿不到音轨，也应保留无声视频而不是整次判失败。"""
+
+    class FakeAsyncClient:
+        """提供最小异步上下文能力，避免真实发起 HTTP 请求。"""
+
+        def __init__(self, **_kwargs: object) -> None:
+            """当前测试不需要记录初始化参数。"""
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            """进入异步上下文管理器。"""
+
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            """退出异步上下文管理器。"""
+
+    monkeypatch.setattr("app.services.sync.httpx.AsyncClient", FakeAsyncClient)
+
+    manager = SyncManager()
+    uploaded: dict[str, object] = {}
+
+    def fake_upload_file(object_key: str, local_path: Path, content_type: str | None = None) -> None:
+        """记录最终上传的无声视频文件。"""
+
+        uploaded["object_key"] = object_key
+        uploaded["content_type"] = content_type
+        uploaded["payload"] = local_path.read_bytes()
+
+    manager._storage = SimpleNamespace(upload_file=fake_upload_file)  # type: ignore[assignment]
+    manager._browser_service = SimpleNamespace(  # type: ignore[assignment]
+        get_instagram_cookies=lambda: asyncio.sleep(0, result={"sessionid": "abc", "csrftoken": "csrf"}),
+        get_user_agent=lambda: asyncio.sleep(0, result="Mozilla/Test"),
+    )
+
+    async def fake_download_media_to_temp_file(
+        _client: object,
+        _url: str,
+        expected_media_type: str,
+        shortcode: str,
+        position: int,
+        attempt: int,
+    ) -> tuple[Path, str]:
+        """返回一个只有视频流的 DASH 文件。"""
+
+        _ = (_client, shortcode, position, attempt)
+        assert expected_media_type == "video"
+        path = tmp_path / "silent-dash.mp4"
+        path.write_bytes(b"silent-dash-video" * 4096)
+        return path, "video/mp4"
+
+    async def fake_probe_media_streams(target: str) -> MediaProbeResult:
+        """无论探测原始文件还是转码后文件，都保持“有视频、无音频”的结论。"""
+
+        _ = target
+        return MediaProbeResult(has_video=True, has_audio=False, video_codec="h264", audio_codec=None)
+
+    manager._download_media_to_temp_file = fake_download_media_to_temp_file  # type: ignore[method-assign]
+    manager._probe_media_streams = fake_probe_media_streams  # type: ignore[method-assign]
+
+    media = SimpleNamespace(
+        position=0,
+        media_type="video",
+        source_url="https://video.cdn.example.com/v/t50.2886-16/12345678_987654321_n.mp4?bytestart=0&byteend=999",
+        audio_url=None,
+        dash_manifest=None,
+        mime_type="video/mp4",
+    )
+
+    object_key, file_size, checksum = asyncio.run(
+        manager._download_and_upload("demo", "ABC123", "https://www.instagram.com/p/ABC123/", media)  # type: ignore[arg-type]
+    )
+
+    assert object_key == "instagram/demo/ABC123/00.mp4"
+    assert file_size == len(b"silent-dash-video" * 4096)
+    assert checksum
+    assert uploaded["content_type"] == "video/mp4"
+    assert uploaded["payload"] == b"silent-dash-video" * 4096
 
 
 def test_download_via_dash_manifest_normalizes_xml_and_allows_mpd_extension(monkeypatch, tmp_path: Path) -> None:
@@ -462,6 +554,8 @@ def test_download_via_dash_manifest_normalizes_xml_and_allows_mpd_extension(monk
     assert isinstance(args, tuple)
     assert "-allowed_extensions" in args
     assert args[args.index("-allowed_extensions") + 1] == "ALL"
+    assert args[args.index("-c:v") + 1] == "libx264"
+    assert args[args.index("-pix_fmt") + 1] == "yuv420p"
     assert (
         captured["manifest_text"]
         == """
@@ -542,6 +636,146 @@ def test_download_and_upload_rejects_audio_only_track_for_video_media(monkeypatc
         assert "不包含视频流" in str(exc)
     else:
         raise AssertionError("预期应拒绝把音频轨误存成视频。")
+
+
+def test_merge_video_and_audio_uses_h264_transcode(monkeypatch, tmp_path: Path) -> None:
+    """音视频合流命令应显式输出 H.264，而不是继续复制原始视频轨。"""
+
+    manager = SyncManager()
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        """模拟成功退出的 `ffmpeg` 子进程。"""
+
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            """返回空输出，表示 ffmpeg 成功完成。"""
+
+            return b"", b""
+
+    async def fake_create_subprocess_exec(*args: object, **kwargs: object) -> FakeProcess:
+        """记录 ffmpeg 调用参数。"""
+
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr("app.services.sync.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+
+    asyncio.run(
+        manager._merge_video_and_audio(  # type: ignore[attr-defined]
+            tmp_path / "video.mp4",
+            tmp_path / "audio.m4a",
+            tmp_path / "output.mp4",
+            shortcode="ABC123",
+            position=0,
+        )
+    )
+
+    args = captured["args"]
+    assert isinstance(args, tuple)
+    assert args[args.index("-c:v") + 1] == "libx264"
+    assert args[args.index("-pix_fmt") + 1] == "yuv420p"
+
+
+def test_download_and_upload_transcodes_non_h264_video_before_upload(monkeypatch, tmp_path: Path) -> None:
+    """最终待上传视频若不是 H.264，应先转码再上传。"""
+
+    class FakeAsyncClient:
+        """提供最小异步上下文能力，避免真实发起 HTTP 请求。"""
+
+        def __init__(self, **_kwargs: object) -> None:
+            """当前测试不需要记录初始化参数。"""
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            """退出异步上下文。"""
+
+    monkeypatch.setattr("app.services.sync.httpx.AsyncClient", FakeAsyncClient)
+
+    manager = SyncManager()
+    uploaded: dict[str, object] = {}
+
+    def fake_upload_file(object_key: str, local_path: Path, content_type: str | None = None) -> None:
+        """记录最终上传的文件内容。"""
+
+        uploaded["object_key"] = object_key
+        uploaded["content_type"] = content_type
+        uploaded["payload"] = local_path.read_bytes()
+
+    manager._storage = SimpleNamespace(upload_file=fake_upload_file)  # type: ignore[assignment]
+    manager._browser_service = SimpleNamespace(  # type: ignore[assignment]
+        get_instagram_cookies=lambda: asyncio.sleep(0, result={"sessionid": "abc", "csrftoken": "csrf"}),
+        get_user_agent=lambda: asyncio.sleep(0, result="Mozilla/Test"),
+    )
+
+    async def fake_download_media_to_temp_file(
+        _client: object,
+        _url: str,
+        expected_media_type: str,
+        shortcode: str,
+        position: int,
+        attempt: int,
+    ) -> tuple[Path, str]:
+        """返回一个已带音轨但 codec 为 VP9 的视频文件。"""
+
+        _ = (shortcode, position, attempt)
+        assert expected_media_type == "video"
+        path = tmp_path / "video-source.mp4"
+        path.write_bytes(b"vp9-video-with-audio" * 4096)
+        return path, "video/mp4"
+
+    async def fake_probe_media_streams(target: str) -> MediaProbeResult:
+        """首次探测发现是 VP9，转码后变成 H.264。"""
+
+        if target.endswith("transcoded-output.mp4"):
+            return MediaProbeResult(has_video=True, has_audio=True, video_codec="h264", audio_codec="aac")
+        return MediaProbeResult(has_video=True, has_audio=True, video_codec="vp9", audio_codec="aac")
+
+    async def fake_transcode_video_to_h264(
+        input_path: Path,
+        output_path: Path,
+        shortcode: str,
+        position: int,
+    ) -> None:
+        """模拟 H.264 转码成功。"""
+
+        assert input_path.read_bytes() == b"vp9-video-with-audio" * 4096
+        assert shortcode == "ABC123"
+        assert position == 0
+        output_path.write_bytes(b"h264-video-with-audio" * 4096)
+
+    def fake_create_temp_file_path(suffix: str = "") -> Path:
+        """为转码结果提供稳定文件名，方便探测分支。"""
+
+        assert suffix == ".mp4"
+        return tmp_path / "transcoded-output.mp4"
+
+    manager._download_media_to_temp_file = fake_download_media_to_temp_file  # type: ignore[method-assign]
+    manager._probe_media_streams = fake_probe_media_streams  # type: ignore[method-assign]
+    manager._transcode_video_to_h264 = fake_transcode_video_to_h264  # type: ignore[method-assign]
+    manager._create_temp_file_path = fake_create_temp_file_path  # type: ignore[method-assign]
+
+    media = SimpleNamespace(
+        position=0,
+        media_type="video",
+        source_url="https://cdn.example.com/video-track.webm",
+        audio_url=None,
+        mime_type="video/webm",
+    )
+
+    object_key, file_size, checksum = asyncio.run(
+        manager._download_and_upload("demo", "ABC123", "https://www.instagram.com/p/ABC123/", media)  # type: ignore[arg-type]
+    )
+
+    assert object_key == "instagram/demo/ABC123/00.mp4"
+    assert file_size == len(b"h264-video-with-audio" * 4096)
+    assert checksum
+    assert uploaded["content_type"] == "video/mp4"
+    assert uploaded["payload"] == b"h264-video-with-audio" * 4096
 
 
 def test_parse_media_probe_result_detects_audio_and_video_streams() -> None:

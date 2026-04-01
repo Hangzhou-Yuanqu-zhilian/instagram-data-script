@@ -4,6 +4,9 @@
 1. 启动一个可持久化登录态的 Playwright 浏览器；
 2. 在项目启动后自动打开本地工作台页面；
 3. 在用户触发抓取时检测 Instagram 是否已登录，必要时引导用户完成登录。
+
+同时，模块会把浏览器原生下载统一收敛到仓库内固定目录，避免用户在 Playwright
+启动的浏览器里手动下载文件后，不知道文件实际落在系统哪个目录。
 """
 
 from __future__ import annotations
@@ -234,15 +237,23 @@ class BrowserSessionService:
         之所以优先选 `chrome`，是因为 Instagram 对“全新 Chromium + 自动化痕迹”
         明显更敏感。真实 Chrome 的 UA、TLS 指纹和媒体能力更接近日常用户环境，
         通常比 Playwright 自带的 Chromium 更不容易直接返回 429。
+
+        此外会显式开启下载接管，并把浏览器下载目录固定到项目配置指定的位置。
+        这样无论是页面里的原生下载按钮，还是后续可能接入的 `page.expect_download()`
+        流程，都会把文件保存到可预期、便于排查的位置。
         """
 
         assert self._playwright is not None
+        downloads_dir = Path(self._settings.playwright_downloads_dir)
+        downloads_dir.mkdir(parents=True, exist_ok=True)
         common_kwargs = {
             "user_data_dir": str(user_data_dir),
             "headless": self._settings.playwright_headless,
             "viewport": {"width": 1440, "height": 960},
             "slow_mo": max(0, self._settings.playwright_slow_mo_ms),
             "locale": self._settings.playwright_locale,
+            "accept_downloads": True,
+            "downloads_path": str(downloads_dir),
             "args": [
                 "--disable-blink-features=AutomationControlled",
                 "--disable-features=IsolateOrigins,site-per-process",
@@ -254,14 +265,18 @@ class BrowserSessionService:
         if preferred_channel:
             try:
                 logger.info("准备使用首选浏览器通道启动。 channel=%s", preferred_channel)
-                return await self._playwright.chromium.launch_persistent_context(
+                context = await self._playwright.chromium.launch_persistent_context(
                     channel=preferred_channel,
                     **common_kwargs,
                 )
+                logger.info("Playwright 浏览器下载目录已固定。 downloads_dir=%s", downloads_dir.resolve())
+                return context
             except Exception as exc:  # noqa: BLE001
                 logger.warning("首选浏览器通道启动失败，回退到默认 Chromium。 channel=%s error=%s", preferred_channel, exc)
 
-        return await self._playwright.chromium.launch_persistent_context(**common_kwargs)
+        context = await self._playwright.chromium.launch_persistent_context(**common_kwargs)
+        logger.info("Playwright 浏览器下载目录已固定。 downloads_dir=%s", downloads_dir.resolve())
+        return context
 
     async def _install_stealth_overrides(self) -> None:
         """注入少量浏览器端补丁，降低显性的自动化特征。

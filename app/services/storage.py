@@ -133,6 +133,19 @@ class ObjectStorage:
         self._client.fput_object(self._bucket, object_key, str(local_path), content_type=content_type)
         logger.info("文件上传到对象存储完成。 bucket=%s object_key=%s", self._bucket, object_key)
 
+    def download_object_to_path(self, object_key: str, target_path: Path) -> None:
+        """把对象存储中的文件下载到本地目标路径。
+
+        导出账号数据时，需要把 MinIO 中已经保存过的媒体重新整理到仓库 `data/exports`
+        下。这里统一封装下载逻辑，避免导出服务直接感知底层 SDK 细节。
+        """
+
+        self.ensure_bucket()
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("开始从对象存储下载文件。 bucket=%s object_key=%s target=%s", self._bucket, object_key, target_path)
+        self._client.fget_object(self._bucket, object_key, str(target_path))
+        logger.info("对象存储文件下载完成。 bucket=%s object_key=%s target=%s", self._bucket, object_key, target_path)
+
     def build_proxy_url(self, post_id: int, media_id: int) -> str:
         """返回供前端访问的后端代理地址。
 

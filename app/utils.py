@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 _XML_ENTITY_PATTERN = re.compile(r"&(?!#\d+;|#x[0-9A-Fa-f]+;|[A-Za-z][A-Za-z0-9]+;)")
+_UNSAFE_PATH_CHARS_PATTERN = re.compile(r"[^0-9A-Za-z._-]+")
 
 
 def sha256_for_file(path: Path) -> str:
@@ -51,6 +52,21 @@ def compact_text(value: str | None, limit: int = 160) -> str:
         return "暂无正文"
     stripped = " ".join(value.split())
     return stripped if len(stripped) <= limit else f"{stripped[: limit - 1]}…"
+
+
+def sanitize_path_component(value: str | None, fallback: str = "unknown") -> str:
+    """把任意文本收敛为适合目录或文件名使用的安全片段。
+
+    导出目录会直接以用户名、shortcode 等业务字段参与拼接路径。
+    如果不先清洗，空白、斜杠和其他特殊字符很容易把导出结构破坏掉。
+    """
+
+    normalized = str(value or "").strip()
+    if not normalized:
+        return fallback
+
+    sanitized = _UNSAFE_PATH_CHARS_PATTERN.sub("_", normalized).strip("._")
+    return sanitized or fallback
 
 
 def extract_instagram_urlgen_metadata(source_url: str) -> dict[str, object]:

@@ -392,6 +392,33 @@ def test_extract_caption_from_meta_description_prefers_tail_text() -> None:
     assert caption == "这是正文内容"
 
 
+def test_normalize_caption_text_drops_translation_and_placeholder_text() -> None:
+    """正文清洗应过滤翻译按钮与仅包含标点的占位内容。"""
+
+    crawler = InstagramCrawler()
+
+    assert crawler._normalize_caption_text("查看翻译") == ""  # type: ignore[attr-defined]
+    assert crawler._normalize_caption_text(".") == ""  # type: ignore[attr-defined]
+    assert crawler._normalize_caption_text("プルプルしてますか？") == "プルプルしてますか？"  # type: ignore[attr-defined]
+
+
+def test_pick_richer_caption_from_object_prefers_real_dom_caption() -> None:
+    """新版详情 DOM 返回多条候选时，应选出真正的作者正文。"""
+
+    crawler = InstagramCrawler()
+
+    caption = crawler._pick_richer_caption_from_object(  # type: ignore[attr-defined]
+        [
+            "查看翻译",
+            "17小时",
+            "プルプルしてますか？",
+            ".",
+        ]
+    )
+
+    assert caption == "プルプルしてますか？"
+
+
 def test_extract_like_count_from_meta_description_reads_likes() -> None:
     """元描述里出现 likes 时，应能提取点赞数。"""
 

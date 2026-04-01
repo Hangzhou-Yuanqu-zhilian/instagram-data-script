@@ -117,6 +117,13 @@ img, video {
   align-items: end;
 }
 
+.workspace-hero__action-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: 12px;
+}
+
 .eyebrow,
 .section-kicker {
   margin: 0 0 14px;
@@ -257,6 +264,11 @@ button,
   color: var(--text);
   border: 1px solid rgba(237, 246, 251, 0.18);
   background: rgba(7, 17, 26, 0.34);
+}
+
+.secondary-action--accent {
+  border-color: rgba(246, 182, 87, 0.34);
+  background: rgba(246, 182, 87, 0.12);
 }
 
 button:hover,
@@ -439,6 +451,97 @@ figcaption {
   color: rgba(242, 109, 109, 0.94);
 }
 
+.task-panel {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 14px;
+  margin-top: 22px;
+  padding: 20px 22px;
+  border: 1px solid rgba(237, 246, 251, 0.14);
+  border-radius: 24px;
+  background: rgba(5, 10, 15, 0.5);
+}
+
+.task-panel__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+
+.task-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 84px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(246, 182, 87, 0.14);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.task-panel__message,
+.task-panel__meta {
+  margin: 0;
+  line-height: 1.7;
+}
+
+.task-panel__message {
+  font-size: 1rem;
+}
+
+.task-panel__meta {
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.task-progress {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(237, 246, 251, 0.1);
+}
+
+.task-progress__bar {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #f6b657, #ffd79a);
+  transition: width 220ms ease;
+}
+
+.task-panel.is-complete {
+  border-color: rgba(129, 198, 170, 0.34);
+  background: rgba(20, 54, 44, 0.28);
+}
+
+.task-panel.is-complete .task-pill,
+.task-panel.is-complete .task-progress__bar {
+  background: linear-gradient(90deg, #81c6aa, #aedfc9);
+  color: #dff4e9;
+}
+
+.task-panel.is-failed {
+  border-color: rgba(242, 109, 109, 0.34);
+  background: rgba(69, 24, 24, 0.28);
+}
+
+.task-panel.is-failed .task-pill,
+.task-panel.is-failed .task-progress__bar {
+  background: linear-gradient(90deg, #f26d6d, #f7a0a0);
+  color: #fff0f0;
+}
+
+.task-panel.is-warning {
+  border-color: rgba(120, 182, 240, 0.34);
+  background: rgba(16, 41, 64, 0.3);
+}
+
 .filter-row {
   display: flex;
   flex-wrap: wrap;
@@ -490,6 +593,10 @@ figcaption {
 
   .workspace-hero__controls {
     align-items: start;
+  }
+
+  .workspace-hero__action-row {
+    justify-content: start;
   }
 }
 

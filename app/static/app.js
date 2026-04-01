@@ -1,15 +1,15 @@
 /**
  * 初始化页面级轻交互。
  *
- * 当前版本除了保留工作台的视觉细节，还额外负责两类与 Playwright 浏览器联动的交互：
- * 1. 顶部 Instagram 登录按钮会请求后端聚焦 Playwright 登录页；
- * 2. 工作台内的“开始抓取”按钮会在必要时等待用户登录，再继续触发抓取任务。
+ * 当前版本除了保留工作台视觉效果，还统一承接两类后台任务的实时状态：
+ * 1. 抓取任务会通过 SSE 展示登录等待、帖子处理和完成摘要；
+ * 2. 导出任务会展示目录准备、媒体导出和最终落盘路径。
  */
 document.addEventListener("DOMContentLoaded", () => {
   setupHeroMotion();
   scrollSelectedPostIntoView();
   setupBrowserSessionActions();
-  setupCrawlTrigger();
+  setupTaskTriggers();
   refreshBrowserSessionBanner();
 });
 
@@ -64,49 +64,283 @@ function setupBrowserSessionActions() {
 }
 
 /**
- * 绑定工作台中的开始抓取按钮。
- *
- * 后端会在必要时等待用户现场登录 Instagram，所以这里需要把按钮态和提示语管理好，
- * 避免用户误以为按钮失效。
+ * 绑定抓取与导出按钮，并统一交给 SSE 任务面板管理状态。
  */
-function setupCrawlTrigger() {
-  const button = document.querySelector("[data-crawl-trigger]");
-  const statusNode = document.querySelector("[data-crawl-status]");
-
-  if (!button || !statusNode) {
+function setupTaskTriggers() {
+  const triggers = Array.from(document.querySelectorAll("[data-task-trigger]"));
+  const panel = createTaskPanelController();
+  if (triggers.length === 0 || !panel) {
     return;
   }
 
-  button.addEventListener("click", async () => {
+  const originalLabels = new Map(triggers.map((button) => [button, button.textContent]));
+  const originalDisabledStates = new Map(triggers.map((button) => [button, button.disabled]));
+  let activeEventSource = null;
+  let activeTaskState = { finished: true };
+
+  function resetButtons() {
+    for (const button of triggers) {
+      button.disabled = Boolean(originalDisabledStates.get(button));
+      button.textContent = originalLabels.get(button);
+    }
+  }
+
+  function closeActiveStream() {
+    if (activeEventSource) {
+      activeEventSource.close();
+      activeEventSource = null;
+    }
+  }
+
+  async function createTask(button) {
     const accountId = button.getAttribute("data-account-id");
-    if (!accountId) {
+    const taskType = button.getAttribute("data-task-type");
+    if (!accountId || !taskType) {
       return;
     }
 
-    const originalText = button.textContent;
-    button.disabled = true;
-    button.textContent = "等待登录或启动抓取…";
-    statusNode.textContent = "如果 Playwright 浏览器里还没登录 Instagram，系统现在会切到登录页；登录完成后会自动继续抓取。";
+    resetButtons();
+    closeActiveStream();
+    activeTaskState = { finished: false, type: taskType };
+
+    for (const trigger of triggers) {
+      trigger.disabled = true;
+    }
+    button.textContent = taskType === "crawl" ? "创建抓取任务…" : "创建导出任务…";
+    panel.show(taskType === "crawl" ? "抓取任务" : "导出任务", taskType);
+    panel.updateMessage("任务已提交，正在等待后端创建。");
+    panel.updateMeta("即将连接实时事件流。");
+    panel.updateProgress(2);
 
     try {
-      const response = await fetch(`/api/accounts/${accountId}/crawl`, { method: "POST" });
+      const response = await fetch(`/api/accounts/${accountId}/${taskType}`, { method: "POST" });
       const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(payload?.detail || "抓取启动失败，请稍后重试。");
+      if (!response.ok || !payload?.task_id) {
+        throw new Error(payload?.detail || "任务创建失败，请稍后重试。");
       }
 
-      statusNode.textContent = payload.accepted
-        ? "抓取任务已进入后台队列，页面稍后刷新后可看到最新进度。"
-        : "该账号已经有抓取任务在执行，无需重复触发。";
-      window.setTimeout(() => {
-        window.location.reload();
-      }, 1200);
+      button.textContent = taskType === "crawl" ? "抓取任务运行中…" : "导出任务运行中…";
+      panel.updateMessage("任务已创建，正在等待实时进度。");
+      panel.updateMeta(`任务 ID：${payload.task_id}`);
+      connectTaskStream(payload.task_id, taskType);
     } catch (error) {
-      statusNode.textContent = error instanceof Error ? error.message : "抓取启动失败，请稍后重试。";
-      button.disabled = false;
-      button.textContent = originalText;
+      activeTaskState.finished = true;
+      resetButtons();
+      panel.markFailed(error instanceof Error ? error.message : "任务创建失败，请稍后重试。");
     }
-  });
+  }
+
+  function connectTaskStream(taskId, taskType) {
+    const source = new EventSource(`/api/tasks/${taskId}/events`);
+    activeEventSource = source;
+
+    source.addEventListener("started", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      panel.show(payload.title || (taskType === "crawl" ? "抓取任务" : "导出任务"), taskType);
+      panel.updateMessage(payload.message || "任务已开始。");
+      panel.updateMeta(`任务 ID：${payload.task_id}`);
+      panel.updateProgress(5);
+    });
+
+    source.addEventListener("stage", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      panel.updateMessage(payload.message || "任务阶段已更新。");
+      panel.updateMeta(payload.stage ? `当前阶段：${payload.stage}` : "任务阶段已更新。");
+    });
+
+    source.addEventListener("progress", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      panel.updateMessage(payload.message || "任务正在执行。");
+      panel.updateMeta(formatProgressMeta(payload));
+      panel.updateProgress(calculatePercent(payload.current, payload.total));
+    });
+
+    source.addEventListener("item", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      panel.updateMessage(payload.message || "已处理一条子任务。");
+      panel.updateMeta(formatItemMeta(payload));
+    });
+
+    source.addEventListener("completed", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      activeTaskState.finished = true;
+      panel.markCompleted(payload.message || "任务已完成。", buildCompletionMeta(payload));
+      resetButtons();
+      closeActiveStream();
+      refreshBrowserSessionBanner();
+    });
+
+    source.addEventListener("failed", (event) => {
+      const payload = parseTaskEvent(event);
+      if (!payload) {
+        return;
+      }
+      activeTaskState.finished = true;
+      panel.markFailed(payload.message || "任务失败，请稍后重试。", buildCompletionMeta(payload));
+      resetButtons();
+      closeActiveStream();
+      refreshBrowserSessionBanner();
+    });
+
+    source.onerror = () => {
+      if (activeTaskState.finished) {
+        closeActiveStream();
+        return;
+      }
+      panel.markWarning("实时连接已中断，可刷新页面查看最终状态。");
+      resetButtons();
+      closeActiveStream();
+    };
+  }
+
+  for (const button of triggers) {
+    button.addEventListener("click", () => {
+      createTask(button);
+    });
+  }
+}
+
+/**
+ * 组装任务面板控制器，避免事件回调直接操作零散 DOM。
+ */
+function createTaskPanelController() {
+  const panel = document.querySelector("[data-task-panel]");
+  if (!panel) {
+    return null;
+  }
+
+  const title = panel.querySelector("[data-task-title]");
+  const kind = panel.querySelector("[data-task-kind]");
+  const message = panel.querySelector("[data-task-message]");
+  const meta = panel.querySelector("[data-task-meta]");
+  const bar = panel.querySelector("[data-task-progress-bar]");
+
+  if (!title || !kind || !message || !meta || !bar) {
+    return null;
+  }
+
+  return {
+    show(taskTitle, taskType) {
+      panel.hidden = false;
+      panel.classList.remove("is-complete", "is-failed", "is-warning");
+      title.textContent = taskTitle;
+      kind.textContent = taskType === "crawl" ? "抓取" : "导出";
+    },
+    updateMessage(value) {
+      message.textContent = value;
+    },
+    updateMeta(value) {
+      meta.textContent = value;
+    },
+    updateProgress(percent) {
+      bar.style.width = `${Math.max(0, Math.min(percent, 100))}%`;
+    },
+    markCompleted(value, metaValue) {
+      panel.classList.add("is-complete");
+      panel.classList.remove("is-failed", "is-warning");
+      message.textContent = value;
+      meta.textContent = metaValue || "任务已成功结束。";
+      bar.style.width = "100%";
+    },
+    markFailed(value, metaValue) {
+      panel.classList.add("is-failed");
+      panel.classList.remove("is-complete", "is-warning");
+      message.textContent = value;
+      meta.textContent = metaValue || "任务已终止。";
+    },
+    markWarning(value) {
+      panel.classList.add("is-warning");
+      panel.classList.remove("is-complete", "is-failed");
+      message.textContent = value;
+    }
+  };
+}
+
+/**
+ * 把 SSE 事件体安全解析成对象。
+ */
+function parseTaskEvent(event) {
+  try {
+    return JSON.parse(event.data);
+  } catch (_error) {
+    return null;
+  }
+}
+
+/**
+ * 根据进度数字估算百分比。
+ */
+function calculatePercent(current, total) {
+  const safeTotal = Number(total);
+  const safeCurrent = Number(current);
+  if (!safeTotal || Number.isNaN(safeTotal) || Number.isNaN(safeCurrent)) {
+    return 12;
+  }
+  return Math.round((safeCurrent / safeTotal) * 100);
+}
+
+/**
+ * 格式化数值化进度的说明文案。
+ */
+function formatProgressMeta(payload) {
+  if (!payload.total) {
+    return payload.message || "任务进行中。";
+  }
+  return `进度：${payload.current}/${payload.total} ${payload.unit || ""}`.trim();
+}
+
+/**
+ * 格式化单项处理结果的说明文案。
+ */
+function formatItemMeta(payload) {
+  const details = [];
+  if (payload.shortcode) {
+    details.push(`帖子 ${payload.shortcode}`);
+  }
+  if (payload.position !== undefined) {
+    details.push(`媒体位 ${payload.position}`);
+  }
+  if (payload.status) {
+    details.push(`状态 ${payload.status}`);
+  }
+  return details.join(" / ") || "子任务状态已更新。";
+}
+
+/**
+ * 根据完成事件构建摘要文案。
+ */
+function buildCompletionMeta(payload) {
+  if (payload.export_root) {
+    return `导出目录：${payload.export_root}`;
+  }
+
+  const summary = payload.summary;
+  if (summary && typeof summary === "object") {
+    const parts = [];
+    for (const [key, value] of Object.entries(summary)) {
+      parts.push(`${key}: ${value}`);
+    }
+    if (parts.length > 0) {
+      return parts.join(" / ");
+    }
+  }
+
+  return payload.reason ? `原因：${payload.reason}` : "任务已结束。";
 }
 
 /**

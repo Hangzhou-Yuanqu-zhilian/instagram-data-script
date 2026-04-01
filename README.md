@@ -33,6 +33,7 @@ APP_BASE_URL=http://127.0.0.1:8080
 LOG_LEVEL=INFO
 PLAYWRIGHT_HEADLESS=false
 PLAYWRIGHT_USER_DATA_DIR=data/playwright
+PLAYWRIGHT_DOWNLOADS_DIR=data/downloads
 PLAYWRIGHT_LOGIN_WAIT_SECONDS=300
 ```
 
@@ -94,12 +95,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\setup_venv_and_start.
 5. 用户完成登录后，请求会继续执行，随后进入后台抓取流程。
 
 登录态会保存在 `PLAYWRIGHT_USER_DATA_DIR` 对应的浏览器用户目录里，因此重启项目后通常不需要重复登录。
+浏览器里手动点击下载的文件会统一保存到 `PLAYWRIGHT_DOWNLOADS_DIR`，默认是仓库内的 `data/downloads`。
 
 ## Playwright 说明
 
 - 默认使用有界面的 Chromium，便于用户现场完成 Instagram 登录。
 - 如需无头运行，可设置 `PLAYWRIGHT_HEADLESS=true`，但这种模式不适合当前“需要人工登录再继续抓取”的桌面工作流。
 - 如果浏览器没有成功拉起，可先确认是否执行过 `python3 -m playwright install chromium`。
+- 如需查看浏览器手动下载的视频或图片，默认到 `data/downloads` 目录查找；也可以通过 `PLAYWRIGHT_DOWNLOADS_DIR` 改成其他固定位置。
 
 ## 运行检查
 

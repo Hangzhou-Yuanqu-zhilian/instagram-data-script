@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import AsyncIterator
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from minio.error import S3Error
@@ -26,8 +28,10 @@ from app.logging_utils import configure_logging
 from app.models import Account, CrawlRun, MediaItem, Post
 from app.schemas import AccountCreate, AccountRead, BrowserSessionRead
 from app.services.browser import BrowserSessionError, InstagramLoginTimeoutError, get_browser_session_service
+from app.services.exporter import AccountExporter
 from app.services.storage import ObjectStorage
 from app.services.sync import SyncManager
+from app.services.task_progress import TaskProgressBus, TaskProgressReporter
 from app.utils import compact_text
 
 settings = get_settings()
@@ -38,6 +42,9 @@ templates = Jinja2Templates(directory="app/templates")
 sync_manager = SyncManager()
 storage = ObjectStorage()
 browser_session_service = get_browser_session_service()
+task_progress_bus = TaskProgressBus()
+account_exporter = AccountExporter(storage=storage)
+STATIC_VERSION = "20260401-sse-2"
 
 
 @asynccontextmanager
@@ -142,6 +149,45 @@ async def _build_browser_session_response() -> BrowserSessionRead:
     return BrowserSessionRead.model_validate(await browser_session_service.get_status())
 
 
+def _require_account(session: Session, account_id: int) -> Account:
+    """读取账号并在不存在时直接抛出 404。"""
+
+    account = session.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    return account
+
+
+async def _stream_task_events(task_id: str) -> AsyncIterator[str]:
+    """把任务事件包装成 SSE 响应体。"""
+
+    try:
+        async for event in task_progress_bus.subscribe(task_id):
+            yield task_progress_bus.encode_sse(event)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+
+
+async def _run_export_task(account_id: int, reporter: TaskProgressReporter) -> None:
+    """在后台执行账号导出，并持续上报阶段与结果。"""
+
+    try:
+        await reporter.started("导出任务已创建，准备扫描账号数据。")
+        summary = await account_exporter.export_account(account_id, reporter)
+        await reporter.completed(
+            f"导出完成，文件已写入 {summary.export_root}。",
+            export_root=summary.export_root,
+            summary={
+                "post_count": summary.post_count,
+                "media_success_count": summary.media_success_count,
+                "media_failed_count": summary.media_failed_count,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("账号导出失败。 account_id=%s error=%s", account_id, exc)
+        await reporter.failed(f"导出失败：{exc}", reason="export_failed")
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request, session: Session = Depends(get_db_session)) -> HTMLResponse:
     """渲染账号总览页。"""
@@ -168,6 +214,7 @@ async def home(request: Request, session: Session = Depends(get_db_session)) -> 
         context={
             "request": request,
             "app_name": settings.app_name,
+            "static_version": STATIC_VERSION,
             "account_rows": account_rows,
             "browser_session": await _build_browser_session_response(),
             "now": datetime.utcnow(),
@@ -215,6 +262,7 @@ async def account_detail(
         context={
             "request": request,
             "app_name": settings.app_name,
+            "static_version": STATIC_VERSION,
             "account": account,
             "summary": summary,
             "posts": [_serialize_post(post) for post in posts],
@@ -256,10 +304,10 @@ def create_account_form(
 
 
 @app.post("/accounts/{account_id}/crawl", response_class=RedirectResponse)
-async def trigger_crawl_form(account_id: int) -> RedirectResponse:
+async def trigger_crawl_form(account_id: int, session: Session = Depends(get_db_session)) -> RedirectResponse:
     """从页面触发同步任务。"""
 
-    await browser_session_service.ensure_logged_in(wait_for_user=True)
+    _require_account(session, account_id)
     sync_manager.trigger(account_id)
     logger.info("收到页面同步触发请求。 account_id=%s", account_id)
     return RedirectResponse(url=f"/accounts/{account_id}", status_code=303)
@@ -283,23 +331,49 @@ def create_account(payload: AccountCreate, session: Session = Depends(get_db_ses
 
 
 @app.post("/api/accounts/{account_id}/crawl")
-async def trigger_crawl_api(account_id: int) -> dict[str, object]:
+async def trigger_crawl_api(account_id: int, session: Session = Depends(get_db_session)) -> dict[str, object]:
     """通过 API 触发后台抓取任务。
 
-    如果浏览器尚未登录 Instagram，这个接口会先把登录页切到前台，
-    等用户完成登录后再真正把同步任务放入后台队列。
+    该接口只负责创建任务并立即返回 `task_id`，真正的登录等待与抓取逻辑
+    都在后台异步执行，前端通过 SSE 实时追踪进度。
     """
 
-    try:
-        await browser_session_service.ensure_logged_in(wait_for_user=True)
-    except InstagramLoginTimeoutError as exc:
-        raise HTTPException(status_code=408, detail=str(exc)) from exc
-    except BrowserSessionError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    account = _require_account(session, account_id)
+    task = await task_progress_bus.create_task("crawl", account_id, f"抓取 @{account.username}")
+    reporter = TaskProgressReporter(task_progress_bus, task.task_id)
+    accepted = sync_manager.trigger(account_id, reporter=reporter)
+    logger.info("收到 API 同步触发请求。 account_id=%s accepted=%s task_id=%s", account_id, accepted, task.task_id)
+    return {"accepted": accepted, "account_id": account_id, "task_id": task.task_id, "task_type": "crawl"}
 
-    accepted = sync_manager.trigger(account_id)
-    logger.info("收到 API 同步触发请求。 account_id=%s accepted=%s", account_id, accepted)
-    return {"accepted": accepted, "account_id": account_id}
+
+@app.post("/api/accounts/{account_id}/export")
+async def trigger_export_api(account_id: int, session: Session = Depends(get_db_session)) -> dict[str, object]:
+    """通过 API 创建账号导出任务并返回任务标识。"""
+
+    account = _require_account(session, account_id)
+    task = await task_progress_bus.create_task("export", account_id, f"导出 @{account.username}")
+    reporter = TaskProgressReporter(task_progress_bus, task.task_id)
+    asyncio.create_task(_run_export_task(account_id, reporter))
+    logger.info("收到 API 导出请求。 account_id=%s task_id=%s", account_id, task.task_id)
+    return {"account_id": account_id, "task_id": task.task_id, "task_type": "export"}
+
+
+@app.get("/api/tasks/{task_id}/events")
+async def task_events(task_id: str) -> StreamingResponse:
+    """返回指定任务的 SSE 事件流。"""
+
+    task = await task_progress_bus.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return StreamingResponse(
+        _stream_task_events(task_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/browser-session", response_model=BrowserSessionRead)

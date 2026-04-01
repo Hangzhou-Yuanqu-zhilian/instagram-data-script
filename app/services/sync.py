@@ -26,6 +26,7 @@ from app.config import get_settings
 from app.db import get_session_factory
 from app.domain import CrawledMedia, CrawledPost, DiscoveredPost
 from app.models import Account, CrawlRun, MediaItem, Post
+from app.services.task_progress import TaskProgressReporter
 from app.utils import (
     guess_extension_from_url,
     looks_like_instagram_dash_track,
@@ -143,6 +144,9 @@ def build_object_key(
     再结合真实响应头和媒体类型推断，尽量避免把视频对象落成 `.jpg`。
     """
 
+    if media_type == "video":
+        return f"instagram/{username}/{shortcode}/{position:02d}.mp4"
+
     fallback_extension = ".mp4" if media_type == "video" else ".jpg"
     extension = guess_extension_from_url(source_url, fallback="")
     if not extension and content_type:
@@ -206,7 +210,7 @@ class SyncManager:
                 len(stale_accounts),
             )
 
-    def trigger(self, account_id: int) -> bool:
+    def trigger(self, account_id: int, reporter: TaskProgressReporter | None = None) -> bool:
         """触发后台同步任务。
 
         Returns:
@@ -216,24 +220,31 @@ class SyncManager:
 
         if account_id in self._running_accounts:
             logger.info("同步任务被忽略，因为账号已在运行中。 account_id=%s", account_id)
+            if reporter is not None:
+                asyncio.create_task(
+                    reporter.failed(
+                        "该账号已经有抓取任务在执行，无需重复触发。",
+                        reason="already_running",
+                    )
+                )
             return False
         self._running_accounts.add(account_id)
         logger.info("同步任务已加入后台队列。 account_id=%s", account_id)
-        asyncio.create_task(self._sync_account(account_id))
+        asyncio.create_task(self._sync_account(account_id, reporter))
         return True
 
-    async def _sync_account(self, account_id: int) -> None:
+    async def _sync_account(self, account_id: int, reporter: TaskProgressReporter | None = None) -> None:
         """执行指定账号的一次完整同步。"""
 
         try:
             async with self._sync_lock:
                 logger.info("开始执行账号同步。 account_id=%s", account_id)
-                await self._run_sync(account_id)
+                await self._run_sync(account_id, reporter)
         finally:
             self._running_accounts.discard(account_id)
             logger.info("账号同步任务已结束并释放运行标记。 account_id=%s", account_id)
 
-    async def _run_sync(self, account_id: int) -> None:
+    async def _run_sync(self, account_id: int, reporter: TaskProgressReporter | None = None) -> None:
         """同步账号并写入运行记录。"""
 
         session_factory = get_session_factory()
@@ -241,6 +252,8 @@ class SyncManager:
             account = session.get(Account, account_id)
             if not account:
                 logger.warning("同步开始前未找到账号，任务直接结束。 account_id=%s", account_id)
+                if reporter is not None:
+                    await reporter.failed("账号不存在，无法开始抓取。", reason="missing_account")
                 return
             run = CrawlRun(account_id=account.id, mode=account.mode, status="running")
             account.status = "running"
@@ -249,6 +262,14 @@ class SyncManager:
             session.commit()
             session.refresh(run)
             logger.info("已创建同步运行记录。 account_id=%s run_id=%s mode=%s", account.id, run.id, account.mode)
+            if reporter is not None:
+                await reporter.started(f"已创建 @{account.username} 的抓取任务。")
+                await reporter.stage("login", "正在检查 Instagram 登录状态。", username=account.username)
+
+        await self._browser_service.ensure_logged_in(wait_for_user=True)
+
+        if reporter is not None:
+            await reporter.stage("discover", "登录检查完成，开始加载账号帖子列表。")
 
         stats = SyncStats()
         try:
@@ -256,16 +277,36 @@ class SyncManager:
                 account = session.get(Account, account_id)
                 if not account:
                     logger.warning("同步执行阶段账号已不存在，任务提前结束。 account_id=%s", account_id)
+                    if reporter is not None:
+                        await reporter.failed("账号在执行阶段已被删除，任务终止。", reason="missing_account")
                     return
                 discovered_posts = await self._crawler.fetch_profile_posts(account.username, account.mode)
                 stats.scanned_posts = len(discovered_posts)
+                if reporter is not None:
+                    await reporter.progress(
+                        0,
+                        len(discovered_posts),
+                        "post",
+                        f"已发现 {len(discovered_posts)} 条帖子，开始抓取详情。",
+                        username=account.username,
+                    )
                 logger.info("开始处理发现的帖子列表。 account_id=%s username=%s count=%s", account.id, account.username, len(discovered_posts))
-                for discovered in discovered_posts:
-                    await self._upsert_post(session, account, discovered, stats)
+                for index, discovered in enumerate(discovered_posts, start=1):
+                    await self._upsert_post(session, account, discovered, stats, reporter=reporter, item_index=index, total_items=len(discovered_posts))
                 account.status = "idle"
                 account.last_crawled_at = datetime.now(timezone.utc)
                 self._finalize_run(session, run.id, "completed", stats, None)
                 session.commit()
+                if reporter is not None:
+                    await reporter.completed(
+                        f"抓取完成：共处理 {stats.scanned_posts} 条帖子。",
+                        summary={
+                            "scanned_posts": stats.scanned_posts,
+                            "new_posts": stats.new_posts,
+                            "recovered_posts": stats.recovered_posts,
+                            "failed_posts": stats.failed_posts,
+                        },
+                    )
                 logger.info(
                     "账号同步完成。 account_id=%s run_id=%s scanned=%s new=%s recovered=%s failed=%s",
                     account.id,
@@ -284,6 +325,17 @@ class SyncManager:
                     account.last_error = str(exc)
                 self._finalize_run(session, run.id, "failed", stats, str(exc))
                 session.commit()
+            if reporter is not None:
+                await reporter.failed(
+                    f"抓取失败：{exc}",
+                    summary={
+                        "scanned_posts": stats.scanned_posts,
+                        "new_posts": stats.new_posts,
+                        "recovered_posts": stats.recovered_posts,
+                        "failed_posts": stats.failed_posts,
+                    },
+                    debug_context=debug_context,
+                )
             logger.exception(
                 "账号同步失败。 account_id=%s run_id=%s error=%s debug_context=%s",
                 account_id,
@@ -292,7 +344,16 @@ class SyncManager:
                 debug_context,
             )
 
-    async def _upsert_post(self, session: Session, account: Account, discovered: DiscoveredPost, stats: SyncStats) -> None:
+    async def _upsert_post(
+        self,
+        session: Session,
+        account: Account,
+        discovered: DiscoveredPost,
+        stats: SyncStats,
+        reporter: TaskProgressReporter | None = None,
+        item_index: int | None = None,
+        total_items: int | None = None,
+    ) -> None:
         """根据发现结果同步单条帖子。"""
 
         existing = session.scalar(
@@ -307,6 +368,22 @@ class SyncManager:
             discovered.shortcode,
             is_new_post,
         )
+        if reporter is not None and item_index is not None and total_items is not None:
+            await reporter.item(
+                "post",
+                "running",
+                f"开始处理帖子 {discovered.shortcode}。",
+                shortcode=discovered.shortcode,
+                current=item_index,
+                total=total_items,
+            )
+            await reporter.progress(
+                item_index - 1,
+                total_items,
+                "post",
+                f"正在处理第 {item_index}/{total_items} 条帖子。",
+                shortcode=discovered.shortcode,
+            )
 
         if existing is None:
             existing = Post(
@@ -336,6 +413,20 @@ class SyncManager:
         if not is_new_post and not needs_detail_refresh(existing) and not media_incomplete and not stored_video_missing_audio:
             existing.crawl_status = "completed"
             session.commit()
+            if reporter is not None and item_index is not None and total_items is not None:
+                await reporter.item(
+                    "post",
+                    "success",
+                    f"帖子 {discovered.shortcode} 已完整，跳过重复抓取。",
+                    shortcode=discovered.shortcode,
+                )
+                await reporter.progress(
+                    item_index,
+                    total_items,
+                    "post",
+                    f"帖子 {discovered.shortcode} 已完成。",
+                    shortcode=discovered.shortcode,
+                )
             logger.info("帖子数据已完整，跳过详情抓取。 account_id=%s shortcode=%s", account.id, discovered.shortcode)
             return
 
@@ -354,11 +445,40 @@ class SyncManager:
             existing.crawl_status = "completed"
             if not is_new_post:
                 stats.recovered_posts += 1
+            if reporter is not None and item_index is not None and total_items is not None:
+                await reporter.item(
+                    "post",
+                    "success",
+                    f"帖子 {discovered.shortcode} 抓取完成。",
+                    shortcode=discovered.shortcode,
+                    media_count=len(detail.media_items),
+                )
+                await reporter.progress(
+                    item_index,
+                    total_items,
+                    "post",
+                    f"帖子 {discovered.shortcode} 已完成。",
+                    shortcode=discovered.shortcode,
+                )
             logger.info("帖子同步成功。 account_id=%s shortcode=%s media_count=%s", account.id, discovered.shortcode, len(detail.media_items))
         except Exception as exc:  # noqa: BLE001
             existing.crawl_status = "failed"
             existing.last_error = str(exc)
             stats.failed_posts += 1
+            if reporter is not None and item_index is not None and total_items is not None:
+                await reporter.item(
+                    "post",
+                    "failed",
+                    f"帖子 {discovered.shortcode} 抓取失败：{exc}",
+                    shortcode=discovered.shortcode,
+                )
+                await reporter.progress(
+                    item_index,
+                    total_items,
+                    "post",
+                    f"帖子 {discovered.shortcode} 处理完成，但包含错误。",
+                    shortcode=discovered.shortcode,
+                )
             logger.exception(
                 "帖子同步失败。 account_id=%s shortcode=%s error=%s debug_context=%s",
                 account.id,
@@ -591,6 +711,16 @@ class SyncManager:
                 result.audio_codec = result.audio_codec or codec_name
         return result
 
+    def _is_h264_codec(self, codec_name: str | None) -> bool:
+        """判断视频 codec 是否已经属于 H.264 家族。
+
+        macOS 原生播放器对 VP9、AV1、HEVC 等格式的可用性并不稳定。
+        这里统一把 `h264/avc1/avc` 视为已兼容，其余格式都进入转码路径。
+        """
+
+        normalized = str(codec_name or "").strip().lower()
+        return normalized in {"h264", "avc1", "avc"}
+
     def _create_temp_file_path(self, suffix: str = "") -> Path:
         """创建一个可手动清理的临时文件路径。"""
 
@@ -649,7 +779,13 @@ class SyncManager:
                 "-map",
                 "0:a:0",
                 "-c:v",
-                "copy",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "medium",
+                "-crf",
+                "20",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -738,9 +874,9 @@ class SyncManager:
     ) -> None:
         """使用 `ffmpeg` 把视频轨和音轨合成为最终 MP4。
 
-        我们选择“视频流直接 copy、音频统一转 AAC”的策略：
-        1. 避免重新编码视频导致速度和清晰度都受影响；
-        2. 让输出 MP4 在浏览器里的兼容性比保留原始音频格式更稳定。
+        这里显式转成 H.264 + AAC，而不是继续 `copy` 原始视频轨。
+        这样做的原因是 Instagram 下载到的很多视频实际是 VP9/AV1 单轨，
+        浏览器通常能播，但 macOS 原生播放器兼容性较差。
         """
 
         process = await asyncio.create_subprocess_exec(
@@ -755,7 +891,13 @@ class SyncManager:
             "-map",
             "1:a:0",
             "-c:v",
-            "copy",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "medium",
+            "-crf",
+            "20",
             "-c:a",
             "aac",
             "-b:a",
@@ -782,6 +924,90 @@ class SyncManager:
                 "ffmpeg 合并视频与音轨失败。 "
                 f"shortcode={shortcode} position={position} stderr={stderr.decode('utf-8', errors='ignore').strip() or '-'}"
             )
+
+    async def _transcode_video_to_h264(
+        self,
+        input_path: Path,
+        output_path: Path,
+        shortcode: str,
+        position: int,
+    ) -> None:
+        """把任意视频文件统一转成 H.264/AAC 的 `.mp4` 输出。
+
+        该步骤专门用于修复“文件能在浏览器播放，但桌面播放器无法打开”的场景。
+        即使输入已经带音轨，也会在这里统一收敛到更通用的编码组合。
+        """
+
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(input_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "medium",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=180)
+        except TimeoutError as exc:
+            process.kill()
+            with suppress(ProcessLookupError):
+                await process.communicate()
+            raise RuntimeError(f"ffmpeg H.264 转码超时。 shortcode={shortcode} position={position}") from exc
+
+        if process.returncode != 0:
+            raise RuntimeError(
+                "ffmpeg H.264 转码失败。 "
+                f"shortcode={shortcode} position={position} stderr={stderr.decode('utf-8', errors='ignore').strip() or '-'}"
+            )
+
+    async def _ensure_h264_video_file(
+        self,
+        input_path: Path,
+        shortcode: str,
+        position: int,
+    ) -> Path:
+        """确保最终待上传视频已经是 H.264。
+
+        为了避免重复转码，这里先通过 `ffprobe` 识别 codec；
+        只有当视频流不是 H.264 时，才额外生成一个转码后的临时文件。
+        """
+
+        probe_result = await self._probe_media_streams(str(input_path))
+        if not probe_result.has_video:
+            raise RuntimeError("待转码文件不包含视频流。")
+        if self._is_h264_codec(probe_result.video_codec):
+            return input_path
+
+        output_path = self._create_temp_file_path(suffix=".mp4")
+        await self._transcode_video_to_h264(
+            input_path=input_path,
+            output_path=output_path,
+            shortcode=shortcode,
+            position=position,
+        )
+        transcoded_probe = await self._probe_media_streams(str(output_path))
+        if not self._is_h264_codec(transcoded_probe.video_codec):
+            raise RuntimeError("视频转码后仍不是 H.264。")
+        return output_path
 
     async def _download_and_upload(
         self,
@@ -900,28 +1126,62 @@ class SyncManager:
                                     if not dash_probe.has_video:
                                         raise RuntimeError("DASH manifest 输出结果不包含视频流。")
                                     if not dash_probe.has_audio:
-                                        raise RuntimeError("DASH manifest 输出结果仍未包含音频流。")
+                                        logger.warning(
+                                            "DASH manifest 输出结果仍未包含音频流，将按无声视频继续保存。 "
+                                            "shortcode=%s position=%s video_codec=%s",
+                                            shortcode,
+                                            media.position,
+                                            dash_probe.video_codec or "-",
+                                        )
+                                    else:
+                                        logger.info(
+                                            "直链无音轨，已回退为 DASH manifest 直出。 shortcode=%s position=%s video_codec=%s audio_codec=%s",
+                                            shortcode,
+                                            media.position,
+                                            dash_probe.video_codec or "-",
+                                            dash_probe.audio_codec or "-",
+                                        )
                                     upload_path = dash_output_path
                                     upload_content_type = "video/mp4"
-                                    logger.info(
-                                        "直链无音轨，已回退为 DASH manifest 直出。 shortcode=%s position=%s video_codec=%s audio_codec=%s",
-                                        shortcode,
-                                        media.position,
-                                        dash_probe.video_codec or "-",
-                                        dash_probe.audio_codec or "-",
-                                    )
                                 except Exception as dash_exc:  # noqa: BLE001
                                     logger.warning(
-                                        "直链无音轨且 DASH manifest 直出失败。 shortcode=%s position=%s error=%s",
+                                        "直链无音轨且 DASH manifest 直出失败，将回退为无声视频继续保存。 "
+                                        "shortcode=%s position=%s error=%s",
                                         shortcode,
                                         media.position,
                                         dash_exc,
                                     )
-                                    raise RuntimeError("检测到 DASH 纯视频轨，但未解析到可用音轨地址。") from dash_exc
+                                    # 某些 Instagram 帖子天然就是无声视频。此时只要已经拿到
+                                    # 可播放的视频轨，就不应把“补音轨失败”升级为整次下载失败，
+                                    # 否则会在重试 3 次后直接放弃保存该帖子。
+                                    upload_path = download_path
+                                    upload_content_type = response_content_type or mime_type
                             elif looks_like_instagram_dash_track(media.source_url):
-                                raise RuntimeError("检测到 DASH 纯视频轨，但未解析到可用音轨地址。")
+                                logger.warning(
+                                    "检测到 DASH 纯视频轨且未解析到音轨地址，将按无声视频继续保存。 "
+                                    "shortcode=%s position=%s source_url=%s",
+                                    shortcode,
+                                    media.position,
+                                    media.source_url,
+                                )
                             else:
                                 raise RuntimeError("视频下载结果未检测到音频流。")
+
+                        h264_path = await self._ensure_h264_video_file(
+                            input_path=upload_path,
+                            shortcode=shortcode,
+                            position=media.position,
+                        )
+                        if h264_path != upload_path:
+                            temp_paths.append(h264_path)
+                            upload_path = h264_path
+                            upload_content_type = "video/mp4"
+                            logger.info(
+                                "视频已转码为 H.264。 shortcode=%s position=%s temp_path=%s",
+                                shortcode,
+                                media.position,
+                                h264_path,
+                            )
 
                     object_key = build_object_key(
                         username,

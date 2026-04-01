@@ -11,19 +11,31 @@
         <p class="lede">最近同步时间：{{ account.last_crawled_at.strftime("%Y-%m-%d %H:%M") if account.last_crawled_at else "尚未执行" }}</p>
       </div>
       <div class="workspace-hero__controls">
-        <button
-          type="button"
-          class="primary-action"
-          data-crawl-trigger
-          data-account-id="{{ account.id }}"
-          {% if is_running %}disabled{% endif %}
-        >
-          {% if is_running %}
-          同步中…
-          {% else %}
-          开始抓取
-          {% endif %}
-        </button>
+        <div class="workspace-hero__action-row">
+          <button
+            type="button"
+            class="primary-action"
+            data-task-trigger
+            data-task-type="crawl"
+            data-account-id="{{ account.id }}"
+            {% if is_running %}disabled{% endif %}
+          >
+            {% if is_running %}
+            同步中…
+            {% else %}
+            开始抓取
+            {% endif %}
+          </button>
+          <button
+            type="button"
+            class="secondary-action secondary-action--accent"
+            data-task-trigger
+            data-task-type="export"
+            data-account-id="{{ account.id }}"
+          >
+            下载全部数据
+          </button>
+        </div>
         <a href="/" class="secondary-action">返回账号列表</a>
       </div>
     </div>
@@ -57,6 +69,20 @@
       当前浏览器尚未就绪：{{ browser_session.startup_error or "等待初始化。" }}
       {% endif %}
     </p>
+    <section class="task-panel" data-task-panel hidden>
+      <div class="task-panel__head">
+        <div>
+          <p class="section-kicker">Task</p>
+          <h2 data-task-title>任务状态</h2>
+        </div>
+        <span class="task-pill" data-task-kind>待命</span>
+      </div>
+      <p class="task-panel__message" data-task-message>点击上方按钮后，这里会显示实时进度。</p>
+      <div class="task-progress" aria-hidden="true">
+        <div class="task-progress__bar" data-task-progress-bar></div>
+      </div>
+      <p class="task-panel__meta" data-task-meta>尚未开始任务。</p>
+    </section>
   </section>
 
   <section class="workspace-grid">
