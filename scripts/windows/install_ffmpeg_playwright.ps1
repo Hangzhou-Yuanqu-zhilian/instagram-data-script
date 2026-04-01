@@ -1,34 +1,43 @@
 <#
 .SYNOPSIS
-为 Windows 本地运行准备 `ffmpeg` 与 Playwright 浏览器依赖。
+Install ffmpeg and Playwright prerequisites for Windows local runs.
 
 .DESCRIPTION
-该脚本面向“直接拿源码运行”的运营或同事机器，负责准备三类运行时前置条件：
-1. 检查系统级 Python 启动器；若缺失，尝试通过 `winget` 安装 Python 3.11；
-2. 检查 `ffmpeg` / `ffprobe`；若缺失，尝试通过 `winget` 安装；
-3. 使用一个仓库内的临时 Python 环境安装 `playwright`，并把 Chromium 下载到
-   当前仓库的 `data\playwright-browsers` 目录。
+This script is the Windows "script A" for teammates who run the project from source.
+It tries to:
+1. Find a usable Python 3.11+ launcher and install Python with winget if missing.
+2. Find ffmpeg and ffprobe and install FFmpeg with winget if missing.
+3. Create a small bootstrap venv and download Playwright Chromium into
+   data\playwright-browsers inside the repository.
 
-脚本是幂等的：已安装的依赖会被跳过，已存在的 Playwright 浏览器目录会继续复用。
-执行完成后，可继续运行 `scripts/windows/setup_venv_and_start.ps1`。
+The file is intentionally ASCII-only so it can be parsed safely by Windows
+PowerShell 5.1 on machines that do not default to UTF-8.
 #>
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $script:BootstrapRoot = Join-Path $script:RepoRoot ".windows-bootstrap"
+$script:DownloadRoot = Join-Path $script:BootstrapRoot "downloads"
 $script:BootstrapVenvPath = Join-Path $script:BootstrapRoot "playwright"
 $script:BootstrapPythonPath = Join-Path $script:BootstrapVenvPath "Scripts\python.exe"
 $script:PlaywrightBrowsersPath = Join-Path $script:RepoRoot "data\playwright-browsers"
+$script:PortableFfmpegRoot = Join-Path $script:BootstrapRoot "ffmpeg"
+$script:PortableFfmpegBinPath = Join-Path $script:PortableFfmpegRoot "bin"
+$script:PythonInstallerUrl = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe"
+$script:PythonInstallerPath = Join-Path $script:DownloadRoot "python-3.11.9-amd64.exe"
+$script:FfmpegZipUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+$script:FfmpegZipPath = Join-Path $script:DownloadRoot "ffmpeg-release-essentials.zip"
 
 <#
 .SYNOPSIS
-输出统一风格的步骤日志。
+Write a step log line with a consistent prefix.
 
 .PARAMETER Message
-当前步骤对应的说明文本。
+Message text for the current step.
 #>
 function Write-Step {
     param(
@@ -36,17 +45,16 @@ function Write-Step {
         [string]$Message
     )
 
-    Write-Host "[安装] $Message" -ForegroundColor Cyan
+    Write-Host "[install] $Message" -ForegroundColor Cyan
 }
 
 <#
 .SYNOPSIS
-把最新的用户级和系统级 PATH 同步到当前 PowerShell 进程。
+Refresh the current process PATH from machine and user scope.
 
 .DESCRIPTION
-`winget` 安装成功后，新的可执行文件目录通常会写入用户或系统 PATH，
-但当前 PowerShell 进程不会自动刷新。这里主动重建一次进程级 PATH，
-避免刚安装完 `ffmpeg` 后同一个窗口里仍然找不到命令。
+winget may update PATH for future shells only. Refreshing PATH here lets the
+same PowerShell window discover newly installed tools without reopening it.
 #>
 function Sync-ProcessPath {
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
@@ -59,13 +67,95 @@ function Sync-ProcessPath {
 
 <#
 .SYNOPSIS
-判断某个外部命令当前是否可用。
+Download a file to disk.
 
-.PARAMETER Name
-需要检测的命令名，例如 `ffmpeg` 或 `winget`。
+.PARAMETER Uri
+Source URL.
+
+.PARAMETER DestinationPath
+Local file path to write.
+
+.DESCRIPTION
+The implementation keeps compatibility with Windows PowerShell 5.1 while still
+working on newer PowerShell versions.
+#>
+function Invoke-DownloadFile {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Uri,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationPath
+    )
+
+    $destinationDirectory = Split-Path -Parent $DestinationPath
+    if ($destinationDirectory) {
+        New-Item -ItemType Directory -Path $destinationDirectory -Force | Out-Null
+    }
+
+    Write-Step "Downloading file. url=$Uri"
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Invoke-WebRequest -Uri $Uri -OutFile $DestinationPath -UseBasicParsing
+    }
+    else {
+        Invoke-WebRequest -Uri $Uri -OutFile $DestinationPath
+    }
+}
+
+<#
+.SYNOPSIS
+Find the directory that contains portable ffmpeg.exe and ffprobe.exe.
 
 .OUTPUTS
-若命令存在，返回 `$true`；否则返回 `$false`。
+Returns the bin directory path, or $null when no valid portable FFmpeg layout exists.
+#>
+function Get-PortableFfmpegBinDirectory {
+    if (-not (Test-Path $script:PortableFfmpegRoot)) {
+        return $null
+    }
+
+    $ffmpegExe = Get-ChildItem -Path $script:PortableFfmpegRoot -Filter "ffmpeg.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $ffmpegExe) {
+        return $null
+    }
+
+    $binDirectory = Split-Path -Parent $ffmpegExe.FullName
+    if (-not (Test-Path (Join-Path $binDirectory "ffprobe.exe"))) {
+        return $null
+    }
+
+    return $binDirectory
+}
+
+<#
+.SYNOPSIS
+Prepend the repository-local FFmpeg directory to PATH when present.
+
+.OUTPUTS
+Returns $true when a usable portable FFmpeg directory was found.
+#>
+function Add-PortableFfmpegToPath {
+    $portableBinDirectory = Get-PortableFfmpegBinDirectory
+    if ($null -eq $portableBinDirectory) {
+        return $false
+    }
+
+    if ($env:Path -notlike "*$portableBinDirectory*") {
+        $env:Path = "$portableBinDirectory;$env:Path"
+    }
+
+    return $true
+}
+
+<#
+.SYNOPSIS
+Check whether an external command is currently available.
+
+.PARAMETER Name
+Command name to look up, such as ffmpeg or winget.
+
+.OUTPUTS
+Returns $true when the command exists, otherwise $false.
 #>
 function Test-ExternalCommand {
     param(
@@ -78,16 +168,16 @@ function Test-ExternalCommand {
 
 <#
 .SYNOPSIS
-验证某个 Python 启动方式是否满足项目最低版本要求。
+Validate that a Python launcher provides Python 3.11 or newer.
 
 .PARAMETER FilePath
-Python 可执行文件或启动器命令，例如 `py`、`python`。
+Python executable or launcher command, such as py or python.
 
 .PARAMETER PrefixArguments
-调用 Python 前需要附加的固定参数，例如 `-3.11`。
+Fixed arguments that must be passed before the version check, such as -3.11.
 
 .OUTPUTS
-若该调用方式可用且 Python 版本不低于 3.11，返回 `$true`。
+Returns $true when the launcher works and points to Python 3.11+.
 #>
 function Test-PythonLauncher {
     param(
@@ -108,14 +198,14 @@ function Test-PythonLauncher {
 
 <#
 .SYNOPSIS
-获取当前机器上可用于创建虚拟环境的 Python 启动方式。
+Find a usable system Python launcher for this repository.
 
 .DESCRIPTION
-优先选择 `py -3.11`，其次回退到 `py -3`、`python`、`python3`。
-如果全部不可用，返回 `$null`，交由上游决定是否自动安装 Python。
+The search prefers py -3.11, then py -3, then python, then python3. The first
+launcher that resolves to Python 3.11+ is returned.
 
 .OUTPUTS
-返回一个包含 `FilePath` 与 `PrefixArguments` 的对象；若未找到则返回 `$null`。
+Returns an object with FilePath and PrefixArguments, or $null if none matches.
 #>
 function Get-PythonLauncher {
     $candidates = @(
@@ -139,17 +229,17 @@ function Get-PythonLauncher {
 
 <#
 .SYNOPSIS
-通过 `winget` 安装一个外部软件包。
+Install a tool through winget by trying multiple package ids.
 
 .DESCRIPTION
-不同机器上的包 ID 可能略有差异，因此这里允许传入多个候选 ID，
-脚本会按顺序尝试，直到某一个安装成功。
+Package ids may differ across machines or sources. The script tries each id
+until one succeeds, then refreshes PATH so the current shell can see it.
 
 .PARAMETER DisplayName
-当前正在安装的软件名称，用于输出可读日志。
+Friendly package name used in logs and errors.
 
 .PARAMETER PackageIds
-可供尝试的 `winget` 包 ID 列表。
+Candidate winget package ids to try in order.
 #>
 function Install-WingetPackage {
     param(
@@ -161,11 +251,11 @@ function Install-WingetPackage {
     )
 
     if (-not (Test-ExternalCommand -Name "winget")) {
-        throw "当前机器未找到 winget，无法自动安装 $DisplayName。请先安装 App Installer，或改为手工安装。"
+        throw "winget was not found. Please install App Installer first, or install $DisplayName manually."
     }
 
     foreach ($packageId in $PackageIds) {
-        Write-Step "尝试通过 winget 安装 $DisplayName。 id=$packageId"
+        Write-Step "Trying winget install for $DisplayName. id=$packageId"
         try {
             & winget install --id $packageId --exact --accept-package-agreements --accept-source-agreements
             if ($LASTEXITCODE -eq 0) {
@@ -174,19 +264,82 @@ function Install-WingetPackage {
             }
         }
         catch {
-            Write-Warning "winget 安装失败，准备尝试下一个包 ID。 id=$packageId error=$($_.Exception.Message)"
+            Write-Warning "winget install failed. Trying next package id. id=$packageId error=$($_.Exception.Message)"
         }
     }
 
-    throw "自动安装 $DisplayName 失败，已尝试这些包 ID：$($PackageIds -join ', ')"
+    throw "Automatic install failed for $DisplayName. Tried package ids: $($PackageIds -join ', ')"
 }
 
 <#
 .SYNOPSIS
-从 `requirements.txt` 提取项目当前锁定的 Playwright 版本。
+Install Python for the current user without winget.
+
+.DESCRIPTION
+The official Python Windows documentation supports silent installs by passing
+/quiet and name=value options to the python.org installer. This fallback avoids
+requiring App Installer on operator machines.
+#>
+function Install-PythonWithoutWinget {
+    Invoke-DownloadFile -Uri $script:PythonInstallerUrl -DestinationPath $script:PythonInstallerPath
+
+    Write-Step "Running the official Python installer in quiet mode."
+    $arguments = @(
+        "/quiet",
+        "InstallAllUsers=0",
+        "PrependPath=1",
+        "Include_pip=1",
+        "Include_launcher=1",
+        "Include_test=0",
+        "SimpleInstall=1"
+    )
+    $process = Start-Process -FilePath $script:PythonInstallerPath -ArgumentList $arguments -PassThru -Wait
+    if ($process.ExitCode -ne 0) {
+        throw "The Python installer exited with code $($process.ExitCode)."
+    }
+
+    Sync-ProcessPath
+}
+
+<#
+.SYNOPSIS
+Install a repository-local portable FFmpeg without winget.
+
+.DESCRIPTION
+FFmpeg is only needed by this repository. When winget is unavailable, downloading
+the portable essentials zip is less fragile than requiring a system-wide install.
+The extracted bin directory is stored under .windows-bootstrap\ffmpeg and both
+scripts know how to reuse it later.
+#>
+function Install-PortableFfmpeg {
+    Invoke-DownloadFile -Uri $script:FfmpegZipUrl -DestinationPath $script:FfmpegZipPath
+
+    $extractRoot = Join-Path $script:PortableFfmpegRoot "extract"
+    if (Test-Path $script:PortableFfmpegRoot) {
+        Remove-Item -Path $script:PortableFfmpegRoot -Recurse -Force
+    }
+
+    New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
+    Write-Step "Extracting portable FFmpeg archive. path=$script:FfmpegZipPath"
+    Expand-Archive -Path $script:FfmpegZipPath -DestinationPath $extractRoot -Force
+
+    $sourceBinDirectory = Get-PortableFfmpegBinDirectory
+    if ($null -eq $sourceBinDirectory) {
+        throw "Portable FFmpeg extraction finished, but ffmpeg.exe or ffprobe.exe was not found."
+    }
+
+    New-Item -ItemType Directory -Path $script:PortableFfmpegBinPath -Force | Out-Null
+    Copy-Item -Path (Join-Path $sourceBinDirectory "*") -Destination $script:PortableFfmpegBinPath -Recurse -Force
+    Remove-Item -Path $extractRoot -Recurse -Force
+    Add-PortableFfmpegToPath | Out-Null
+}
+
+<#
+.SYNOPSIS
+Read the pinned Playwright version from requirements.txt.
 
 .OUTPUTS
-如果找到 `playwright==x.y.z`，返回对应版本号；否则返回空字符串。
+Returns the version from playwright==x.y.z, or an empty string when not found.
 #>
 function Get-PlaywrightVersionFromRequirements {
     $requirementsPath = Join-Path $script:RepoRoot "requirements.txt"
@@ -206,15 +359,15 @@ function Get-PlaywrightVersionFromRequirements {
 
 <#
 .SYNOPSIS
-确保仓库内的 Playwright Chromium 已下载完成。
+Ensure that Playwright Chromium is downloaded into the repository.
 
 .DESCRIPTION
-该步骤会创建一个仅用于“下载浏览器”的临时虚拟环境，避免把项目主虚拟环境
-和运行时下载逻辑耦合在一起。浏览器文件统一放在 `data\playwright-browsers`，
-后续脚本 B 会复用同一路径启动项目。
+The project runtime venv should stay focused on the app itself. This helper uses
+a small bootstrap venv only for downloading browsers, then stores them in
+data\playwright-browsers so script B can reuse the same files.
 
 .PARAMETER PythonLauncher
-创建临时虚拟环境时所使用的系统 Python 启动方式。
+System Python launcher used to create the bootstrap venv.
 #>
 function Ensure-PlaywrightBrowsers {
     param(
@@ -222,62 +375,74 @@ function Ensure-PlaywrightBrowsers {
         [pscustomobject]$PythonLauncher
     )
 
-    Write-Step "准备 Playwright Chromium 浏览器目录。 path=$script:PlaywrightBrowsersPath"
+    Write-Step "Preparing Playwright browser directory. path=$script:PlaywrightBrowsersPath"
     New-Item -ItemType Directory -Path $script:BootstrapRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $script:PlaywrightBrowsersPath -Force | Out-Null
 
     if (-not (Test-Path $script:BootstrapPythonPath)) {
-        Write-Step "创建用于下载 Playwright 浏览器的临时虚拟环境。 path=$script:BootstrapVenvPath"
+        Write-Step "Creating bootstrap venv for Playwright downloads. path=$script:BootstrapVenvPath"
         & $PythonLauncher.FilePath @($PythonLauncher.PrefixArguments + @("-m", "venv", $script:BootstrapVenvPath))
         if ($LASTEXITCODE -ne 0) {
-            throw "创建 Playwright 临时虚拟环境失败。"
+            throw "Failed to create the Playwright bootstrap venv."
         }
     }
 
     $playwrightVersion = Get-PlaywrightVersionFromRequirements
     $playwrightSpec = if ($playwrightVersion) { "playwright==$playwrightVersion" } else { "playwright" }
 
-    Write-Step "安装 Playwright Python 包。 package=$playwrightSpec"
+    Write-Step "Installing Playwright package into bootstrap venv. package=$playwrightSpec"
     & $script:BootstrapPythonPath -m pip install --upgrade pip
     & $script:BootstrapPythonPath -m pip install $playwrightSpec
 
     $env:PLAYWRIGHT_BROWSERS_PATH = $script:PlaywrightBrowsersPath
-    Write-Step "下载 Playwright Chromium。 PLAYWRIGHT_BROWSERS_PATH=$env:PLAYWRIGHT_BROWSERS_PATH"
+    Write-Step "Installing Playwright Chromium. PLAYWRIGHT_BROWSERS_PATH=$env:PLAYWRIGHT_BROWSERS_PATH"
     & $script:BootstrapPythonPath -m playwright install chromium
     if ($LASTEXITCODE -ne 0) {
-        throw "Playwright Chromium 下载失败。"
+        throw "Playwright Chromium download failed."
     }
 }
 
 Set-Location $script:RepoRoot
 Sync-ProcessPath
+Add-PortableFfmpegToPath | Out-Null
 
 $pythonLauncher = Get-PythonLauncher
 if ($null -eq $pythonLauncher) {
-    Install-WingetPackage -DisplayName "Python 3.11" -PackageIds @(
-        "Python.Python.3.11",
-        "Python.Python.3.12"
-    )
+    if (Test-ExternalCommand -Name "winget") {
+        Install-WingetPackage -DisplayName "Python 3.11" -PackageIds @(
+            "Python.Python.3.11",
+            "Python.Python.3.12"
+        )
+    }
+    else {
+        Install-PythonWithoutWinget
+    }
     $pythonLauncher = Get-PythonLauncher
 }
 
 if ($null -eq $pythonLauncher) {
-    throw "未找到可用的 Python 3.11+。请先手工安装 Python 后重试。"
+    throw "Python 3.11+ was not found after install. Please install Python manually and run this script again."
 }
 
 if (-not (Test-ExternalCommand -Name "ffmpeg") -or -not (Test-ExternalCommand -Name "ffprobe")) {
-    Install-WingetPackage -DisplayName "FFmpeg" -PackageIds @(
-        "Gyan.FFmpeg",
-        "Gyan.FFmpeg.Shared",
-        "BtbN.FFmpeg.GPL"
-    )
+    if (Test-ExternalCommand -Name "winget") {
+        Install-WingetPackage -DisplayName "FFmpeg" -PackageIds @(
+            "Gyan.FFmpeg",
+            "Gyan.FFmpeg.Shared",
+            "BtbN.FFmpeg.GPL"
+        )
+    }
+    else {
+        Install-PortableFfmpeg
+    }
 }
 
 Sync-ProcessPath
+Add-PortableFfmpegToPath | Out-Null
 if (-not (Test-ExternalCommand -Name "ffmpeg") -or -not (Test-ExternalCommand -Name "ffprobe")) {
-    throw "FFmpeg 安装后仍未在 PATH 中找到 ffmpeg/ffprobe，请重新打开 PowerShell 后重试。"
+    throw "FFmpeg is still unavailable after installation. Reopen PowerShell and try again."
 }
 
 Ensure-PlaywrightBrowsers -PythonLauncher $pythonLauncher
 
-Write-Step "脚本 A 执行完成。下一步请运行 scripts/windows/setup_venv_and_start.ps1"
+Write-Step "Script A finished. Next run scripts/windows/setup_venv_and_start.ps1"

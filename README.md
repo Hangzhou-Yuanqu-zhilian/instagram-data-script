@@ -62,9 +62,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\setup_venv_and_start.
 说明：
 
 - 脚本 A 会尽量通过 `winget` 自动安装缺失的 Python 3.11 与 FFmpeg。
+- 如果机器没有 `winget`，脚本 A 会回退为：下载 Python 官方安装器静默安装，并把 FFmpeg 便携版下载到仓库内的 `.windows-bootstrap\ffmpeg`。
 - 脚本 A 会把 Playwright Chromium 下载到仓库内的 `data\playwright-browsers` 目录。
 - 脚本 B 会复用上面的浏览器目录，因此两步脚本需要在同一个源码目录下执行。
 - 如果 `.env` 没有显式配置 `PLAYWRIGHT_BROWSER_CHANNEL`，脚本 B 会默认使用 Playwright Chromium，不强依赖本机 Chrome。
+- 两个 `.ps1` 脚本已改成 ASCII-only，专门规避 Windows PowerShell 5.1 对 UTF-8 无 BOM 脚本的解析兼容问题。
 - 由于 `scripts/start.sh` 是 Unix shell 脚本，脚本 B 在 Windows 下会按它的等价步骤启动服务，而不是强依赖 Git Bash。
 
 启动后会自动执行这些步骤：
