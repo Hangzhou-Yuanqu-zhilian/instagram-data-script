@@ -163,6 +163,7 @@ async def home(request: Request, session: Session = Depends(get_db_session)) -> 
             }
         )
     return templates.TemplateResponse(
+        request=request,
         name="home.html",
         context={
             "request": request,
@@ -209,6 +210,7 @@ async def account_detail(
     background_media = next(iter(background_post.media_items), None) if background_post else None
 
     return templates.TemplateResponse(
+        request=request,
         name="account_detail.html",
         context={
             "request": request,
